@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tapo-cloud"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["ontapo"]
+
+[project.scripts]
+tapo-cloud = "tapo_cloud.__main__:main"
+
+[tool.setuptools]
+packages = ["tapo_cloud"]
+script-files = ["tapo-pull", "contrib/tapo-rtsp.sh"]

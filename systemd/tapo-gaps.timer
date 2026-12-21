@@ -1,0 +1,9 @@
+[Unit]
+Description=Alert on SD clips the pull has not fetched in time (timer)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=10s
+
+[Install]
+WantedBy=timers.target

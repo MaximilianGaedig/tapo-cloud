@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch Tapo settings, cards, pulls and live recording
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/tapo-cloud/env
+Environment=TAPO_CLOUD=%h/tapo-cloud/.venv/bin/tapo-cloud TAPO_SYSTEMCTL="systemctl --user"
+StateDirectory=tapo-watch
+ExecStart=%h/tapo-cloud/.venv/bin/python3 %h/tapo-cloud/monitor/tapo-watch.py

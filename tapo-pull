@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Archive SD clips, oldest first, with one playback client per camera.
+
+The relay plays at 1/1 to keep every frame. Wait for a quiet tail on the
+card instead of invalidating the last recording at the end of each pass.
+"""
+import argparse
+import asyncio
+from contextlib import closing
+import sqlite3
+import sys
+import ctypes
+from collections import defaultdict
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+TC = os.environ.get("TAPO_CARD_DRIVER")
+SETTLE = 120
+
+
+def cloud(*args, timeout):
+    # Never forward account diagnostics or raw relay errors to the journal.
+    command = [TC] if TC else [sys.executable, __file__, "--card"]
+    try:
+        run = subprocess.run([*command, *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as timeout_error:
+        if args[0] == "download":
+            raise
+        # Keep complete records emitted before a hung day. Never acknowledge
+        # this as a completed daily reconciliation.
+        output = (timeout_error.stdout or b"").rpartition(b"\n")[0]
+        run = subprocess.CompletedProcess(command, 124, output.decode())
+    if args[0] == "download":
+        run.check_returncode()
+    for line in run.stdout.splitlines():
+        if line.startswith("{"):
+            yield json.loads(line)
+    run.check_returncode()
+
+
+async def card(action, cam, *args):
+    """One bounded SD operation. Keep relay diagnostics out of the journal."""
+    import re
+    from datetime import timedelta
+    import ontapo.relay as relay
+    from tapo_cloud.__main__ import _load_session, _cameras, _save_session
+
+    session = _load_session()
+    try:
+        camera = next(c for c in await _cameras(session) if c.name == cam)
+        session.app_server = camera.app_server or session.app_server
+        region = re.search(r"([a-z]+\d+)-app-", session.app_server)[1]
+        relay.CIPC_HOST = f"{region}-cipc-api.i.tplinkcloud.com"
+        dev = session.device(camera.device_id, name=cam)
+        if action == "download":
+            day, stage, index, name = args
+            # A card can rotate between the listing and the download. Resolve
+            # the saved identity again, even if the date index no longer lists it.
+            matches = [c for c in await dev.search_day(day)
+                       if c.start.strftime("%Y%m%d-%H%M%S.ts") == name]
+            if matches:
+                clip = max(matches, key=lambda c: c.duration_seconds)
+                path = Path(stage) / name
+                size = await dev.download(clip, str(path), retries=0)
+                print(json.dumps(dict(file=str(path), bytes=size, clip_s=clip.duration_seconds)))
+            return
+
+        now = await dev.camera_now()
+        today = now.strftime("%Y%m%d")
+        incomplete = False
+        dates = {today}
+        try:
+            dates.update(await dev.recording_dates((now - timedelta(days=400)).strftime("%Y%m%d"), today))
+        except Exception:
+            incomplete = True
+        if action == "sweep":
+            # The date index omitted a whole day on Garden. Cover at least a
+            # month, the entire observed card span and all unresolved dates.
+            first = min(now.date() - timedelta(days=30), datetime.strptime(min(dates), "%Y%m%d").date())
+            dates.update((first + timedelta(days=d)).strftime("%Y%m%d")
+                         for d in range((now.date() - first).days + 1))
+            dates.update(args)
+        for day in sorted(dates, reverse=True):
+            try:
+                clips = await dev.search_day(day)
+            except Exception:
+                incomplete = True
+                continue
+            for c in clips:
+                print(json.dumps(dict(start=c.start.isoformat(), end=c.end.isoformat(),
+                                      seconds=c.duration_seconds)), flush=True)
+        _save_session(session)
+        if incomplete:
+            raise RuntimeError("incomplete card listing")
+    finally:
+        await session.aclose()
+
+
+def duration(path):
+    probe = os.environ.get("TAPO_FFPROBE", "ffprobe")
+    return float(subprocess.check_output(
+        [probe, "-v", "quiet", "-show_entries", "format=duration",
+         "-of", "csv=p=0", path], timeout=30))
+
+
+def valid(path, seconds):
+    if path.stat().st_size <= 0:
+        return False
+    measured = duration(path)
+    return measured > 0 and measured + 1.5 >= seconds
+
+
+def fetch(cam, day, index, clip, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A kill, relay error or index change must never leave a resumable .ts.
+    # Retain interrupted attempts out of the archive namespace for inspection.
+    incoming = path.parents[3] / ".tapo-incoming"
+    incoming.mkdir(mode=0o700, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(dir=incoming, prefix=cam + "-"))
+    part = stage / path.name
+    for row in cloud("download", cam, day, stage, str(index), path.name, timeout=clip["seconds"] + 120):
+        if row.get("file") != str(part) or not row.get("bytes"):
+            continue
+        if row["clip_s"] < clip["seconds"] or row["bytes"] != part.stat().st_size:
+            continue
+        # Relay metadata alone doesn't prove the stream lasted that long.
+        if not valid(part, row["clip_s"]):
+            continue
+        # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE). Publish in
+        # one step. The archive guard can seal the inode immediately.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(-100, os.fsencode(part), -100, os.fsencode(path), 1):
+            raise OSError(ctypes.get_errno(), "publishing SD clip")
+        print(json.dumps({**row, "file": str(path)}), flush=True)
+        return True
+    return False
+
+
+def status(root, cause):
+    with (root / ".pull-state").open("a") as stream:
+        stream.write("\n" + cause)
+
+
+def latest(root):
+    with (root / ".pull-state").open("rb") as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 512))
+        return stream.read().decode(errors="replace").strip().split("\n")[-1]
+
+
+def queue(dest, cam):
+    state = dest.parent / ".tapo-queue"
+    state.mkdir(mode=0o700, exist_ok=True)
+    db = sqlite3.connect(state / (cam + ".sqlite"))
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS clips (
+            name TEXT PRIMARY KEY, end REAL, seconds REAL, idx INTEGER,
+            ready INTEGER DEFAULT NULL, attempts INTEGER DEFAULT 0, tried REAL DEFAULT 0,
+            verified TEXT, daily REAL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS scan (id INTEGER PRIMARY KEY, swept REAL, horizon REAL);
+        INSERT OR IGNORE INTO scan VALUES (1, 0, 0);
+    """)
+    return db
+
+
+def destinations(root, name):
+    path = root / name[:8] / name
+    yield path
+    yield path.parent / "recovered" / name
+    for attempt in range(2, 1000000):
+        yield path.parent / f"recovered-{attempt}" / name
+
+
+def inspect(root, row):
+    files = []
+    for path in destinations(root, row["name"]):
+        if not path.exists():
+            if path.parent.name == row["name"][:8]:
+                continue
+            break
+        st = path.stat()
+        files.append((path, st.st_ino, st.st_size, st.st_mtime_ns))
+    fingerprint = repr((row["seconds"], files))
+    if files and fingerprint == row["verified"]:
+        return fingerprint
+    for path, *_ in reversed(files):
+        try:
+            if valid(path, row["seconds"]):
+                return fingerprint
+        except (ValueError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def reconcile(db, root, cam, now):
+    daily = now - db.execute("SELECT swept FROM scan").fetchone()[0] >= 86400
+    pending = [r[0] for r in db.execute("SELECT DISTINCT substr(name,1,8) FROM clips WHERE NOT ready")]
+    days = defaultdict(list)
+    incomplete = False
+    try:
+        for clip in cloud("sweep" if daily else "clips", cam, *pending, timeout=240):
+            start = datetime.fromisoformat(clip["start"])
+            days[start.strftime("%Y%m%d")].append((start, clip))
+    except subprocess.CalledProcessError:
+        incomplete = True
+    if not days:
+        raise ValueError("empty SD index")
+    oldest = min(start.timestamp() for clips in days.values() for start, _ in clips)
+    # Durably register every clip before starting any downloads. Never infer
+    # completion or expiry from disappearance in a subsequent card listing.
+    with db:
+        for clips in days.values():
+            for idx, (start, clip) in enumerate(clips):
+                end = datetime.fromisoformat(clip["end"]).timestamp()
+                db.execute("""INSERT INTO clips(name,end,seconds,idx) VALUES(?,?,?,?)
+                              ON CONFLICT(name) DO UPDATE SET end=excluded.end,
+                              seconds=excluded.seconds, idx=excluded.idx
+                              WHERE excluded.seconds >= clips.seconds""",
+                           (start.strftime("%Y%m%d-%H%M%S.ts"), end, end - start.timestamp(), idx))
+        if not incomplete or not db.execute("SELECT horizon FROM scan").fetchone()[0]:
+            db.execute("UPDATE scan SET horizon=?", (max(0, now - oldest),))
+    names = {start.strftime("%Y%m%d-%H%M%S.ts") for clips in days.values() for start, _ in clips}
+    # Probe outside the transaction so the independent watchdog can always read.
+    updates = []
+    for row in db.execute("SELECT * FROM clips").fetchall():
+        if row["ready"] and row["name"] not in names:
+            continue
+        verified = inspect(root, row)
+        audit = now if daily and not incomplete and not verified and now - row["end"] >= SETTLE else row["daily"]
+        if row["ready"] is None or verified != row["verified"] or audit != row["daily"]:
+            updates.append((verified, bool(verified), audit, row["name"]))
+    with db:
+        db.executemany("UPDATE clips SET verified=?, ready=?, daily=? WHERE name=?", updates)
+        if daily and not incomplete:
+            db.execute("UPDATE scan SET swept=?", (now,))
+    if incomplete:
+        raise ValueError("incomplete SD listing")
+
+
+def pull(dest, cam):
+    root = dest / cam
+    root.mkdir(parents=True, exist_ok=True)
+    ok = root / ".pull-ok"
+    status(root, "reading SD index")
+    with closing(queue(dest, cam)) as db:
+        scanned = True
+        try:
+            reconcile(db, root, cam, time.time())
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            status(root, "reading SD index " + type(error).__name__)
+            scanned = False
+        # Queue by clip end at discovery and by last attempt thereafter. One bad relay or vanished day cannot
+        # prevent another clip from getting its turn. Refresh during backlogs.
+        deadline = time.monotonic() + 240
+        waiting = db.execute("""SELECT * FROM clips WHERE NOT ready AND end <= ?
+                                ORDER BY CASE WHEN tried=0 THEN end ELSE tried END, name""", (time.time() - SETTLE,)).fetchall()
+        failed = None
+        for row in waiting:
+            name = row["name"]
+            with db:
+                db.execute("UPDATE clips SET attempts=attempts+1, tried=? WHERE name=?", (time.time(), name))
+            status(root, "downloading " + name)
+            try:
+                path = next(p for p in destinations(root, name) if not p.exists())
+                done = fetch(cam, name[:8], row["idx"], row, path)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                done = False
+            if done:
+                with db:
+                    db.execute("UPDATE clips SET ready=1 WHERE name=?", (name,))
+                ok.touch()
+            else:
+                failed = failed or name
+            if time.monotonic() >= deadline:
+                return False
+        if failed:
+            status(root, "download failed " + failed)
+        if failed or not scanned:
+            return False
+    status(root, "caught up")
+    ok.touch()
+    return True
+
+
+def main():
+    if sys.argv[1:2] == ["--card"]:
+        return asyncio.run(card(*sys.argv[2:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dest", type=Path)
+    parser.add_argument("camera")
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    while True:
+        try:
+            success = pull(args.dest, args.camera)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            root = args.dest / args.camera
+            status(root, latest(root) + " " + type(error).__name__)
+            success = False
+        state = latest(args.dest / args.camera)
+        print(args.camera, state, flush=True)
+        if args.once:
+            return int(not success)
+        time.sleep(300 if success else 60)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

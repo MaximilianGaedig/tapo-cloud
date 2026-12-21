@@ -1,0 +1,9 @@
+[Unit]
+Description=Alert once when a Tapo SD pull stalls (timer)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,15 @@
+# Optional 24 h recording of one camera's live view (VGA sub stream; HD = main stream, ~25 GB/day)
+[Unit]
+Description=Record Tapo %I live view over the cloud relay
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=-%h/.config/tapo-cloud/env
+ExecStart=%h/tapo-cloud/.venv/bin/tapo-cloud live %I %h/backup/tapo-live VGA
+Restart=always
+RestartSec=30
+Nice=5
+
+[Install]
+WantedBy=default.target

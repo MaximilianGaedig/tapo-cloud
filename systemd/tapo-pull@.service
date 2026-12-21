@@ -1,0 +1,15 @@
+# One per camera: systemctl --user enable --now tapo-pull@$(systemd-escape 'Camera Name').service
+[Unit]
+Description=Pull Tapo %I SD recordings
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=-%h/.config/tapo-cloud/env
+ExecStart=%h/tapo-cloud/.venv/bin/tapo-pull %h/backup/tapo %I
+Restart=always
+RestartSec=60
+Nice=10
+
+[Install]
+WantedBy=default.target
